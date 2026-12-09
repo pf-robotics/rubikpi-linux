@@ -22,6 +22,8 @@
 
 bool rtw_disable_lps_deep_mode;
 EXPORT_SYMBOL(rtw_disable_lps_deep_mode);
+static bool rtw_disable_scan_offload;
+bool rtw_disable_ips;
 bool rtw_bf_support = true;
 unsigned int rtw_debug_mask;
 EXPORT_SYMBOL(rtw_debug_mask);
@@ -35,10 +37,14 @@ EXPORT_SYMBOL(rtw_debug_mask);
 bool rtw_edcca_enabled = true;
 
 module_param_named(disable_lps_deep, rtw_disable_lps_deep_mode, bool, 0644);
+module_param_named(disable_scan_offload, rtw_disable_scan_offload, bool, 0444);
+module_param_named(disable_ips, rtw_disable_ips, bool, 0644);
 module_param_named(support_bf, rtw_bf_support, bool, 0644);
 module_param_named(debug_mask, rtw_debug_mask, uint, 0644);
 
 MODULE_PARM_DESC(disable_lps_deep, "Set Y to disable Deep PS");
+MODULE_PARM_DESC(disable_ips, "Set Y to disable inactive power save (IPS). Leaving IPS powers the chip on and reloads the BB/RF tables, which takes over 1 s on USB devices and is done on every reconnect or roam");
+MODULE_PARM_DESC(disable_scan_offload, "Set Y to scan in software (mac80211) instead of firmware scan offload");
 MODULE_PARM_DESC(support_bf, "Set Y to enable beamformee support");
 MODULE_PARM_DESC(debug_mask, "Debugging mask");
 
@@ -258,6 +264,8 @@ static void rtw_watch_dog_work(struct work_struct *work)
 	/* make sure BB/RF is working for dynamic mech */
 	rtw_leave_lps(rtwdev);
 
+	rtw_hci_tx_watchdog(rtwdev);
+
 	rtw_phy_dynamic_mechanism(rtwdev);
 
 	data.rtwdev = rtwdev;
@@ -302,7 +310,7 @@ static void rtw_ips_work(struct work_struct *work)
 	struct rtw_dev *rtwdev = container_of(work, struct rtw_dev, ips_work);
 
 	mutex_lock(&rtwdev->mutex);
-	if (rtwdev->hw->conf.flags & IEEE80211_CONF_IDLE)
+	if ((rtwdev->hw->conf.flags & IEEE80211_CONF_IDLE) && !rtw_disable_ips)
 		rtw_enter_ips(rtwdev);
 	mutex_unlock(&rtwdev->mutex);
 }
@@ -1719,6 +1727,12 @@ static void __update_firmware_feature(struct rtw_dev *rtwdev,
 
 	feature = le32_to_cpu(fw_hdr->feature);
 	fw->feature = feature & FW_FEATURE_SIG ? feature : 0;
+
+	/* Without this feature bit the driver never starts a firmware scan and
+	 * mac80211 falls back to its software scan.
+	 */
+	if (rtw_disable_scan_offload)
+		fw->feature &= ~FW_FEATURE_SCAN_OFFLOAD;
 
 	if (rtwdev->chip->id == RTW_CHIP_TYPE_8822C &&
 	    RTW_FW_SUIT_VER_CODE(rtwdev->fw) < RTW_FW_VER_CODE(9, 9, 13))
