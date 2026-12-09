@@ -294,6 +294,10 @@ static void rtw_usb_write_port_tx_complete(struct urb *urb)
 
 		/* always ACK for others, then they won't be marked as drop */
 		ieee80211_tx_info_clear_status(info);
+		/* no rate in this status: keep the one from the firmware RA
+		 * report (see rtw_fw_update_tx_rate)
+		 */
+		info->status.rates[0].idx = -1;
 		if (info->flags & IEEE80211_TX_CTL_NO_ACK)
 			info->flags |= IEEE80211_TX_STAT_NOACK_TRANSMITTED;
 		else
@@ -301,6 +305,9 @@ static void rtw_usb_write_port_tx_complete(struct urb *urb)
 
 		ieee80211_tx_status_irqsafe(hw, skb);
 	}
+
+	/* frames held back by the airtime queue limit can go out now */
+	queue_work(rtwdev->tx_wq, &rtwdev->tx_work);
 
 	kfree(txcb);
 }

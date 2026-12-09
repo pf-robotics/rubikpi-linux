@@ -68,6 +68,77 @@ struct rtw_fw_iter_ra_data {
 	u8 *payload;
 };
 
+/* mac80211 estimates the airtime of queued frames (AQL) from the last TX
+ * rate of the station. The TX status of this driver carries no rate, as the
+ * firmware picks it, so pass on the rate the firmware reports.
+ */
+static void rtw_fw_update_tx_rate(struct rtw_dev *rtwdev,
+				  struct ieee80211_sta *sta,
+				  const struct rate_info *ri)
+{
+	struct ieee80211_hw *hw = rtwdev->hw;
+	struct ieee80211_tx_info info = {};
+	struct ieee80211_tx_rate *r = &info.status.rates[0];
+	struct ieee80211_supported_band *sband;
+	int i;
+
+	r->count = 1;
+	info.status.rates[1].idx = -1;
+
+	if (ri->flags & RATE_INFO_FLAGS_VHT_MCS) {
+		ieee80211_rate_set_vht(r, ri->mcs, ri->nss);
+		r->flags |= IEEE80211_TX_RC_VHT_MCS;
+	} else if (ri->flags & RATE_INFO_FLAGS_MCS) {
+		r->idx = ri->mcs;
+		r->flags |= IEEE80211_TX_RC_MCS;
+	} else {
+		u16 bitrate = 0;
+
+		if (!hw->conf.chandef.chan)
+			return;
+		sband = hw->wiphy->bands[hw->conf.chandef.chan->band];
+		if (!sband || !sband->n_bitrates)
+			return;
+		for (i = 0; i < sband->n_bitrates; i++) {
+			if (sband->bitrates[i].bitrate == ri->legacy) {
+				bitrate = ri->legacy;
+				break;
+			}
+		}
+		/* a rate this band does not have (seen with a fixed rate set
+		 * on 5 GHz): assume the slowest one rather than keep a stale,
+		 * faster rate that would let too much queue up
+		 */
+		if (!bitrate)
+			bitrate = sband->bitrates[0].bitrate;
+
+		/* Without a channel context mac80211 reads a legacy rate
+		 * index as one of the 2.4 GHz band, whatever the band in use.
+		 */
+		sband = hw->wiphy->bands[NL80211_BAND_2GHZ];
+		if (!sband)
+			return;
+		r->idx = -1;
+		for (i = 0; i < sband->n_bitrates; i++) {
+			if (sband->bitrates[i].bitrate == bitrate) {
+				r->idx = i;
+				break;
+			}
+		}
+		if (r->idx < 0)
+			return;
+	}
+
+	if (ri->flags & RATE_INFO_FLAGS_SHORT_GI)
+		r->flags |= IEEE80211_TX_RC_SHORT_GI;
+	if (ri->bw == RATE_INFO_BW_80)
+		r->flags |= IEEE80211_TX_RC_80_MHZ_WIDTH;
+	else if (ri->bw == RATE_INFO_BW_40)
+		r->flags |= IEEE80211_TX_RC_40_MHZ_WIDTH;
+
+	ieee80211_tx_rate_update(hw, sta, &info);
+}
+
 static void rtw_fw_ra_report_iter(void *data, struct ieee80211_sta *sta)
 {
 	struct rtw_fw_iter_ra_data *ra_data = data;
@@ -117,6 +188,8 @@ legacy:
 
 	si->ra_report.desc_rate = rate;
 	si->ra_report.bit_rate = bit_rate;
+
+	rtw_fw_update_tx_rate(ra_data->rtwdev, sta, &si->ra_report.txrate);
 
 	sta->deflink.agg.max_rc_amsdu_len = get_max_amsdu_len(bit_rate);
 }
