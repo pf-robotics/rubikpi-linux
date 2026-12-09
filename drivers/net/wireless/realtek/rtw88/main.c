@@ -24,6 +24,7 @@ bool rtw_disable_lps_deep_mode;
 EXPORT_SYMBOL(rtw_disable_lps_deep_mode);
 static bool rtw_disable_scan_offload;
 bool rtw_disable_ips;
+static bool rtw_usb_aql = true;
 bool rtw_bf_support = true;
 unsigned int rtw_debug_mask;
 EXPORT_SYMBOL(rtw_debug_mask);
@@ -39,11 +40,13 @@ bool rtw_edcca_enabled = true;
 module_param_named(disable_lps_deep, rtw_disable_lps_deep_mode, bool, 0644);
 module_param_named(disable_scan_offload, rtw_disable_scan_offload, bool, 0444);
 module_param_named(disable_ips, rtw_disable_ips, bool, 0644);
+module_param_named(usb_aql, rtw_usb_aql, bool, 0444);
 module_param_named(support_bf, rtw_bf_support, bool, 0644);
 module_param_named(debug_mask, rtw_debug_mask, uint, 0644);
 
 MODULE_PARM_DESC(disable_lps_deep, "Set Y to disable Deep PS");
 MODULE_PARM_DESC(disable_ips, "Set Y to disable inactive power save (IPS). Leaving IPS powers the chip on and reloads the BB/RF tables, which takes over 1 s on USB devices and is done on every reconnect or roam");
+MODULE_PARM_DESC(usb_aql, "Set N to not use the mac80211 airtime queue limit (AQL) on USB devices");
 MODULE_PARM_DESC(disable_scan_offload, "Set Y to scan in software (mac80211) instead of firmware scan offload");
 MODULE_PARM_DESC(support_bf, "Set Y to enable beamformee support");
 MODULE_PARM_DESC(debug_mask, "Debugging mask");
@@ -235,6 +238,10 @@ static void rtw_watch_dog_work(struct work_struct *work)
 
 	rtw_coex_wl_status_check(rtwdev);
 	rtw_coex_query_bt_hid_list(rtwdev);
+
+	/* in case a txq with frames held back was not picked up again */
+	if (!list_empty(&rtwdev->txqs))
+		queue_work(rtwdev->tx_wq, &rtwdev->tx_work);
 
 	if (busy_traffic != test_bit(RTW_FLAG_BUSY_TRAFFIC, rtwdev->flags))
 		rtw_coex_wl_status_change_notify(rtwdev, 0);
@@ -2264,6 +2271,11 @@ int rtw_register_hw(struct rtw_dev *rtwdev, struct ieee80211_hw *hw)
 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_SCAN_RANDOM_SN);
 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_SET_SCAN_DWELL);
+	/* Needs the TX work to run again on TX completion, which only the
+	 * USB HCI does.
+	 */
+	if (rtw_hci_type(rtwdev) == RTW_HCI_TYPE_USB && rtw_usb_aql)
+		wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_AQL);
 
 #ifdef CONFIG_PM
 	hw->wiphy->wowlan = rtwdev->chip->wowlan_stub;
