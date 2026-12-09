@@ -63,6 +63,8 @@ struct rtw_usb_tx_data {
 struct rtw_usb {
 	struct rtw_dev *rtwdev;
 	struct usb_device *udev;
+	struct usb_interface *intf;
+	u8 tx_stuck_cnt;
 
 	/* protects usb_data_index */
 	spinlock_t usb_lock;

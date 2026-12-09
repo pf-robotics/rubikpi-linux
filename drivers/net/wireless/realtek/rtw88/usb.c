@@ -14,6 +14,17 @@
 #include "ps.h"
 #include "usb.h"
 
+/* watch dog periods (2 s each) with the error set before the device is reset */
+#define RTW_USB_TX_STUCK_CNT	2
+
+static bool rtw_usb_reset_on_tx_stuck = true;
+module_param_named(reset_on_tx_stuck, rtw_usb_reset_on_tx_stuck, bool, 0644);
+MODULE_PARM_DESC(reset_on_tx_stuck, "Set N to not reset the USB device when the chip stops transmitting");
+
+/* test hook: pretend the error is set until the reset has been queued */
+static bool rtw_usb_inject_tx_stuck;
+module_param_named(inject_tx_stuck, rtw_usb_inject_tx_stuck, bool, 0644);
+
 #define RTW_USB_MAX_RXQ_LEN	512
 
 struct rtw_usb_txcb {
@@ -719,6 +730,39 @@ static void rtw_usb_interface_cfg(struct rtw_dev *rtwdev)
 	/* empty function for rtw_hci_ops */
 }
 
+/* The chip can latch a TX packet buffer request error: the pages of a TX
+ * queue stay allocated, nothing is transmitted any more and RX keeps working.
+ * Seen with RTL8822CU after a firmware scan. Clearing the status bit,
+ * restarting the TX DMA or restarting the firmware does not help; only a USB
+ * reset brings TX back. Called every 2 seconds from the watch dog work.
+ */
+static void rtw_usb_tx_watchdog(struct rtw_dev *rtwdev)
+{
+	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
+	u32 status;
+
+	if (!rtw_usb_reset_on_tx_stuck)
+		return;
+
+	status = rtw_read32(rtwdev, REG_TXDMA_STATUS);
+	if (rtw_usb_inject_tx_stuck)
+		status |= BIT_TXPKTBUF_REQ_ERR;
+
+	if (!(status & BIT_TXPKTBUF_REQ_ERR)) {
+		rtwusb->tx_stuck_cnt = 0;
+		return;
+	}
+
+	if (++rtwusb->tx_stuck_cnt < RTW_USB_TX_STUCK_CNT)
+		return;
+
+	rtwusb->tx_stuck_cnt = 0;
+	rtw_usb_inject_tx_stuck = false;
+	rtw_err(rtwdev, "tx packet buffer request error (0x%08x), resetting usb device\n",
+		status);
+	usb_queue_reset_device(rtwusb->intf);
+}
+
 static struct rtw_hci_ops rtw_usb_ops = {
 	.tx_write = rtw_usb_tx_write,
 	.tx_kick_off = rtw_usb_tx_kick_off,
@@ -728,6 +772,7 @@ static struct rtw_hci_ops rtw_usb_ops = {
 	.deep_ps = rtw_usb_deep_ps,
 	.link_ps = rtw_usb_link_ps,
 	.interface_cfg = rtw_usb_interface_cfg,
+	.tx_watchdog = rtw_usb_tx_watchdog,
 
 	.write8  = rtw_usb_write8,
 	.write16 = rtw_usb_write16,
@@ -864,6 +909,7 @@ int rtw_usb_probe(struct usb_interface *intf, const struct usb_device_id *id)
 
 	rtwusb = rtw_get_usb_priv(rtwdev);
 	rtwusb->rtwdev = rtwdev;
+	rtwusb->intf = intf;
 
 	ret = rtw_usb_alloc_rx_bufs(rtwusb);
 	if (ret)
