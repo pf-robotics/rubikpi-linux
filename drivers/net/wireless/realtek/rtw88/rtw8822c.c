@@ -18,6 +18,22 @@
 #include "bf.h"
 #include "efuse.h"
 
+static bool rfk_reuse;
+module_param(rfk_reuse, bool, 0644);
+MODULE_PARM_DESC(rfk_reuse,
+		 "on a channel change, reuse the TX gain and DPK calibration done earlier on that channel when nothing else has changed (default N)");
+
+static uint rfk_reuse_max_age;
+module_param(rfk_reuse_max_age, uint, 0644);
+MODULE_PARM_DESC(rfk_reuse_max_age,
+		 "rfk_reuse: seconds after which a kept calibration is done again (default 0 = no limit)");
+
+/* half of the chip's threshold for running IQK again (iqk_threshold 8) */
+static uint rfk_reuse_thermal = 4;
+module_param(rfk_reuse_thermal, uint, 0644);
+MODULE_PARM_DESC(rfk_reuse_thermal,
+		 "rfk_reuse: largest thermal meter change per RF path since the kept calibration (default 4)");
+
 #define IQK_DONE_8822C 0xaa
 
 static void rtw8822c_config_trx_mode(struct rtw_dev *rtwdev, u8 tx_path,
@@ -1869,6 +1885,9 @@ static void rtw8822c_phy_set_param(struct rtw_dev *rtwdev)
 	u8 cck_gi_l_bnd_msb = 0;
 	u8 cck_gi_l_bnd_lsb = 0;
 	bool is_tx2_path;
+
+	/* the chip is being initialized again: drop kept calibration results */
+	memset(dm_info->rfk_cache, 0, sizeof(dm_info->rfk_cache));
 
 	/* power on BB/RF domain */
 	rtw_write8_set(rtwdev, REG_SYS_FUNC_EN,
@@ -4214,13 +4233,183 @@ static void rtw8822c_do_dpk(struct rtw_dev *rtwdev)
 	rtw8822c_dpk_restore_registers(rtwdev, DPK_BB_REG_NUM, bckp);
 }
 
+static bool rtw8822c_rfk_thermal_ok(struct rtw_dev *rtwdev,
+				    const u8 *thermal)
+{
+	struct rtw_dm_info *dm_info = &rtwdev->dm_info;
+	u8 path;
+
+	for (path = 0; path < rtwdev->hal.rf_path_num; path++) {
+		if (thermal[path] == 0xff || dm_info->thermal_avg[path] == 0xff)
+			return false;
+		if (abs(dm_info->thermal_avg[path] - thermal[path]) >
+		    rfk_reuse_thermal)
+			return false;
+	}
+	return true;
+}
+
+/* Keep the result of a full calibration, but only when both parts worked. */
+static void rtw8822c_rfk_cache_save(struct rtw_dev *rtwdev, u32 rf18)
+{
+	struct rtw_dm_info *dm_info = &rtwdev->dm_info;
+	struct rtw_dpk_info *dpk_info = &dm_info->dpk_info;
+	struct rtw_gapk_info *txgapk = &dm_info->gapk;
+	struct rtw_hal *hal = &rtwdev->hal;
+	struct rtw_rfk_cache *c, *slot = NULL;
+	u8 path;
+	int i;
+
+	/* a slot for this channel never holds an older, failed result */
+	for (i = 0; i < RTW_RFK_CACHE_NUM; i++)
+		if (dm_info->rfk_cache[i].rf18 == rf18)
+			dm_info->rfk_cache[i].stamp = 0;
+
+	if (!txgapk->read_txgain || (dm_info->dm_flags & BIT(RTW_DM_CAP_TXGAPK)) ||
+	    (rtwdev->efuse.power_track_type >= 4 &&
+	     rtwdev->efuse.power_track_type <= 7) ||
+	    !dpk_info->is_dpk_pwr_on || dpk_info->dpk_ch != (rf18 & 0xff))
+		return;
+	for (path = 0; path < hal->rf_path_num; path++) {
+		if (!test_bit(path, dpk_info->dpk_path_ok) ||
+		    dm_info->thermal_avg[path] == 0xff)
+			return;
+	}
+
+	/* an empty slot, else the one used longest ago */
+	for (i = 0; i < RTW_RFK_CACHE_NUM; i++) {
+		c = &dm_info->rfk_cache[i];
+		if (!slot || !c->stamp ||
+		    (slot->stamp && time_before(c->last_used, slot->last_used)))
+			slot = c;
+	}
+
+	memset(slot, 0, sizeof(*slot));
+	slot->rf18 = rf18;
+	slot->rf_path_num = hal->rf_path_num;
+	slot->antenna_tx = hal->antenna_tx;
+	slot->antenna_rx = hal->antenna_rx;
+	memcpy(slot->thermal, dm_info->thermal_avg, sizeof(slot->thermal));
+	slot->gapk_channel = txgapk->channel;
+	memcpy(slot->gapk_offset, txgapk->offset, sizeof(slot->gapk_offset));
+	slot->dpk_band = dpk_info->dpk_band;
+	slot->dpk_ch = dpk_info->dpk_ch;
+	slot->dpk_bw = dpk_info->dpk_bw;
+	bitmap_copy(slot->dpk_path_ok, dpk_info->dpk_path_ok, DPK_RF_PATH_NUM);
+	memcpy(slot->thermal_dpk, dpk_info->thermal_dpk, sizeof(slot->thermal_dpk));
+	memcpy(slot->dpk_result, dpk_info->result, sizeof(slot->dpk_result));
+	memcpy(slot->dpk_txagc, dpk_info->dpk_txagc, sizeof(slot->dpk_txagc));
+	memcpy(slot->dpk_coef, dpk_info->coef, sizeof(slot->dpk_coef));
+	memcpy(slot->dpk_gs, dpk_info->dpk_gs, sizeof(slot->dpk_gs));
+	memcpy(slot->thermal_dpk_delta, dpk_info->thermal_dpk_delta,
+	       sizeof(slot->thermal_dpk_delta));
+	memcpy(slot->pre_pwsf, dpk_info->pre_pwsf, sizeof(slot->pre_pwsf));
+	slot->stamp = jiffies ?: 1;
+	slot->last_used = slot->stamp;
+}
+
+/* Find a kept result that matches the radio as it is now. Any doubt means a
+ * full calibration.
+ */
+static struct rtw_rfk_cache *rtw8822c_rfk_cache_find(struct rtw_dev *rtwdev,
+						     u32 rf18)
+{
+	struct rtw_dm_info *dm_info = &rtwdev->dm_info;
+	struct rtw_hal *hal = &rtwdev->hal;
+	struct rtw_rfk_cache *c;
+	int i;
+
+	if (!dm_info->dpk_info.is_dpk_pwr_on || !dm_info->gapk.read_txgain)
+		return NULL;
+
+	for (i = 0; i < RTW_RFK_CACHE_NUM; i++) {
+		c = &dm_info->rfk_cache[i];
+		if (!c->stamp || c->rf18 != rf18)
+			continue;
+		if ((rfk_reuse_max_age &&
+		     time_after(jiffies, c->stamp +
+				(unsigned long)rfk_reuse_max_age * HZ)) ||
+		    c->rf_path_num != hal->rf_path_num ||
+		    c->antenna_tx != hal->antenna_tx ||
+		    c->antenna_rx != hal->antenna_rx ||
+		    !rtw8822c_rfk_thermal_ok(rtwdev, c->thermal))
+			return NULL;
+		return c;
+	}
+	return NULL;
+}
+
+/* Write the TX gain table of this band from the channel's kept measurement,
+ * with TX paused as in rtw8822c_txgapk().
+ */
+static void rtw8822c_rfk_cache_load_gapk(struct rtw_dev *rtwdev,
+					 struct rtw_rfk_cache *c)
+{
+	static const u32 bb_reg[2] = {REG_TX_PTCL_CTRL, REG_TX_FIFO};
+	struct rtw_gapk_info *txgapk = &rtwdev->dm_info.gapk;
+	u32 bb_reg_backup[2];
+
+	txgapk->channel = c->gapk_channel;
+	memcpy(txgapk->offset, c->gapk_offset, sizeof(txgapk->offset));
+
+	rtw8822c_rfk_handshake(rtwdev, true);
+	rtw8822c_txgapk_backup_bb_reg(rtwdev, bb_reg,
+				      bb_reg_backup, ARRAY_SIZE(bb_reg));
+	rtw8822c_txgapk_tx_pause(rtwdev);
+	rtw8822c_txgapk_write_tx_gain(rtwdev);
+	rtw8822c_txgapk_reload_bb_reg(rtwdev, bb_reg,
+				      bb_reg_backup, ARRAY_SIZE(bb_reg));
+	rtw8822c_rfk_handshake(rtwdev, false);
+}
+
+static void rtw8822c_rfk_cache_load_dpk(struct rtw_dev *rtwdev,
+					struct rtw_rfk_cache *c)
+{
+	struct rtw_dpk_info *dpk_info = &rtwdev->dm_info.dpk_info;
+
+	dpk_info->dpk_band = c->dpk_band;
+	dpk_info->dpk_ch = c->dpk_ch;
+	dpk_info->dpk_bw = c->dpk_bw;
+	bitmap_copy(dpk_info->dpk_path_ok, c->dpk_path_ok, DPK_RF_PATH_NUM);
+	memcpy(dpk_info->thermal_dpk, c->thermal_dpk, sizeof(c->thermal_dpk));
+	memcpy(dpk_info->result, c->dpk_result, sizeof(c->dpk_result));
+	memcpy(dpk_info->dpk_txagc, c->dpk_txagc, sizeof(c->dpk_txagc));
+	memcpy(dpk_info->coef, c->dpk_coef, sizeof(c->dpk_coef));
+	memcpy(dpk_info->dpk_gs, c->dpk_gs, sizeof(c->dpk_gs));
+	memcpy(dpk_info->thermal_dpk_delta, c->thermal_dpk_delta,
+	       sizeof(c->thermal_dpk_delta));
+	memcpy(dpk_info->pre_pwsf, c->pre_pwsf, sizeof(c->pre_pwsf));
+	rtw8822c_dpk_reload_data(rtwdev);
+	dpk_info->is_reload = true;
+}
+
 static void rtw8822c_phy_calibration(struct rtw_dev *rtwdev)
 {
+	struct rtw_rfk_cache *c = NULL;
+	u32 rf18;
+
+	rf18 = rtw_read_rf(rtwdev, RF_PATH_A, 0x18, RFREG_MASK);
+	if (rfk_reuse)
+		c = rtw8822c_rfk_cache_find(rtwdev, rf18);
+
 	rtw8822c_rfk_power_save(rtwdev, false);
-	rtw8822c_do_gapk(rtwdev);
+	if (c)
+		rtw8822c_rfk_cache_load_gapk(rtwdev, c);
+	else
+		rtw8822c_do_gapk(rtwdev);
 	rtw8822c_do_iqk(rtwdev);
-	rtw8822c_do_dpk(rtwdev);
+	if (c) {
+		rtw8822c_rfk_cache_load_dpk(rtwdev, c);
+		c->last_used = jiffies ?: 1;
+	} else {
+		rtw8822c_do_dpk(rtwdev);
+		rtw8822c_rfk_cache_save(rtwdev, rf18);
+	}
 	rtw8822c_rfk_power_save(rtwdev, true);
+
+	rtw_dbg(rtwdev, RTW_DBG_RFK, "[RFK] ch %u: %s\n",
+		rtwdev->hal.current_channel,
+		c ? "reused the kept GAPK/DPK results" : "full calibration");
 }
 
 static void rtw8822c_dpk_track(struct rtw_dev *rtwdev)
