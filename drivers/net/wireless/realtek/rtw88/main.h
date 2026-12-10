@@ -1622,6 +1622,36 @@ struct rtw_gapk_info {
 	u8 channel;
 };
 
+/* RF calibration results kept per channel for rtw8822c rfk_reuse */
+#define RTW_RFK_CACHE_NUM 20
+
+struct rtw_rfk_cache {
+	unsigned long stamp;	/* jiffies of the full calibration; 0 = empty */
+	unsigned long last_used;	/* jiffies of the last save or reuse */
+	u32 rf18;		/* band, channel and bandwidth (RF 0x18) */
+	u8 rf_path_num;
+	u32 antenna_tx;
+	u32 antenna_rx;
+	u8 thermal[RTW_RF_PATH_MAX];
+
+	/* TX gain calibration */
+	u8 gapk_channel;
+	s8 gapk_offset[RF_GAIN_NUM][RTW_RF_PATH_MAX];
+
+	/* DPK */
+	u8 dpk_band;
+	u8 dpk_ch;
+	u8 dpk_bw;
+	DECLARE_BITMAP(dpk_path_ok, DPK_RF_PATH_NUM);
+	u8 thermal_dpk[DPK_RF_PATH_NUM];
+	u8 dpk_result[RTW_RF_PATH_MAX];
+	u8 dpk_txagc[RTW_RF_PATH_MAX];
+	u32 dpk_coef[RTW_RF_PATH_MAX][20];
+	u16 dpk_gs[RTW_RF_PATH_MAX];
+	u8 thermal_dpk_delta[RTW_RF_PATH_MAX];
+	u8 pre_pwsf[RTW_RF_PATH_MAX];
+};
+
 #define EDCCA_TH_L2H_IDX 0
 #define EDCCA_TH_H2L_IDX 1
 #define EDCCA_TH_L2H_LB 48
@@ -1726,6 +1756,7 @@ struct rtw_dm_info {
 	u32 dm_flags; /* enum rtw_dm_cap */
 	struct rtw_iqk_info iqk;
 	struct rtw_gapk_info gapk;
+	struct rtw_rfk_cache rfk_cache[RTW_RFK_CACHE_NUM];
 	bool is_bt_iqk_timeout;
 
 	s8 l2h_th_ini;
