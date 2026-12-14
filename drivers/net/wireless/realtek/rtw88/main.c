@@ -23,6 +23,7 @@
 bool rtw_disable_lps_deep_mode;
 EXPORT_SYMBOL(rtw_disable_lps_deep_mode);
 static bool rtw_disable_scan_offload;
+static bool rtw_disable_bcn_filter;
 bool rtw_disable_ips;
 static bool rtw_usb_aql = true;
 bool rtw_bf_support = true;
@@ -39,6 +40,7 @@ bool rtw_edcca_enabled = true;
 
 module_param_named(disable_lps_deep, rtw_disable_lps_deep_mode, bool, 0644);
 module_param_named(disable_scan_offload, rtw_disable_scan_offload, bool, 0444);
+module_param_named(disable_bcn_filter, rtw_disable_bcn_filter, bool, 0444);
 module_param_named(disable_ips, rtw_disable_ips, bool, 0644);
 module_param_named(usb_aql, rtw_usb_aql, bool, 0444);
 module_param_named(support_bf, rtw_bf_support, bool, 0644);
@@ -48,6 +50,7 @@ MODULE_PARM_DESC(disable_lps_deep, "Set Y to disable Deep PS");
 MODULE_PARM_DESC(disable_ips, "Set Y to disable inactive power save (IPS). Leaving IPS powers the chip on and reloads the BB/RF tables, which takes over 1 s on USB devices and is done on every reconnect or roam");
 MODULE_PARM_DESC(usb_aql, "Set N to not use the mac80211 airtime queue limit (AQL) on USB devices");
 MODULE_PARM_DESC(disable_scan_offload, "Set Y to scan in software (mac80211) instead of firmware scan offload");
+MODULE_PARM_DESC(disable_bcn_filter, "Set Y to let mac80211 watch beacons instead of the firmware beacon filter (connection loss is then found by mac80211)");
 MODULE_PARM_DESC(support_bf, "Set Y to enable beamformee support");
 MODULE_PARM_DESC(debug_mask, "Debugging mask");
 
@@ -1740,6 +1743,15 @@ static void __update_firmware_feature(struct rtw_dev *rtwdev,
 	 */
 	if (rtw_disable_scan_offload)
 		fw->feature &= ~FW_FEATURE_SCAN_OFFLOAD;
+
+	/* With the firmware beacon filter, mac80211 stops watching beacons and
+	 * relies on the firmware to report a lost AP. When the AP vanishes
+	 * (power loss) the firmware may never send that report, and the station
+	 * stays "associated" until something above notices. Without the bit,
+	 * mac80211's own beacon-loss/probe logic disconnects within seconds.
+	 */
+	if (rtw_disable_bcn_filter)
+		fw->feature &= ~FW_FEATURE_BCN_FILTER;
 
 	if (rtwdev->chip->id == RTW_CHIP_TYPE_8822C &&
 	    RTW_FW_SUIT_VER_CODE(rtwdev->fw) < RTW_FW_VER_CODE(9, 9, 13))
