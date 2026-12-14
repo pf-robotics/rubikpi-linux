@@ -4270,6 +4270,11 @@ static void rtw8822c_rfk_cache_save(struct rtw_dev *rtwdev, u32 rf18)
 	     rtwdev->efuse.power_track_type <= 7) ||
 	    !dpk_info->is_dpk_pwr_on || dpk_info->dpk_ch != (rf18 & 0xff))
 		return;
+	/* rtw8822c_do_dpk() reloaded the last DPK instead of measuring again:
+	 * keeping it would give an old result a new thermal value and stamp.
+	 */
+	if (dpk_info->is_reload)
+		return;
 	for (path = 0; path < hal->rf_path_num; path++) {
 		if (!test_bit(path, dpk_info->dpk_path_ok) ||
 		    dm_info->thermal_avg[path] == 0xff)
@@ -4366,6 +4371,7 @@ static void rtw8822c_rfk_cache_load_dpk(struct rtw_dev *rtwdev,
 					struct rtw_rfk_cache *c)
 {
 	struct rtw_dpk_info *dpk_info = &rtwdev->dm_info.dpk_info;
+	u8 path;
 
 	dpk_info->dpk_band = c->dpk_band;
 	dpk_info->dpk_ch = c->dpk_ch;
@@ -4380,6 +4386,16 @@ static void rtw8822c_rfk_cache_load_dpk(struct rtw_dev *rtwdev,
 	       sizeof(c->thermal_dpk_delta));
 	memcpy(dpk_info->pre_pwsf, c->pre_pwsf, sizeof(c->pre_pwsf));
 	rtw8822c_dpk_reload_data(rtwdev);
+	/* rtw8822c_dpk_reload_data() leaves 0x1b58 as rtw8822c_dpk_track() set
+	 * it on the last channel; write the kept value so that the register
+	 * and pre_pwsf agree, as after rtw8822c_dpk_result_reset().
+	 */
+	for (path = 0; path < rtwdev->hal.rf_path_num; path++) {
+		rtw_write32_mask(rtwdev, REG_NCTL0, BIT_SUBPAGE,
+				 0x8 | (path << 1));
+		rtw_write32_mask(rtwdev, 0x1b58, GENMASK(6, 0),
+				 dpk_info->pre_pwsf[path]);
+	}
 	dpk_info->is_reload = true;
 }
 
