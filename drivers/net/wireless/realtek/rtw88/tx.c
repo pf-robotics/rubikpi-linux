@@ -212,6 +212,8 @@ static void rtw_tx_report_tx_status(struct rtw_dev *rtwdev,
 
 	info = IEEE80211_SKB_CB(skb);
 	ieee80211_tx_info_clear_status(info);
+	/* no rate in this status: keep the one from the firmware RA report */
+	info->status.rates[0].idx = -1;
 	if (acked)
 		info->flags |= IEEE80211_TX_STAT_ACK;
 	else
@@ -661,7 +663,14 @@ void __rtw_tx_work(struct rtw_dev *rtwdev)
 		ieee80211_txq_get_depth(txq, &frame_cnt, &byte_cnt);
 		rtw_txq_push(rtwdev, rtwtxq, frame_cnt);
 
-		list_del_init(&rtwtxq->list);
+		/* mac80211 can hold frames back (airtime queue limit, stopped
+		 * queue). It does not wake the queue again for them, so keep
+		 * the txq listed; the HCI runs this work again when frames
+		 * have been sent.
+		 */
+		ieee80211_txq_get_depth(txq, &frame_cnt, &byte_cnt);
+		if (!frame_cnt)
+			list_del_init(&rtwtxq->list);
 	}
 
 	rtw_hci_tx_kick_off(rtwdev);
