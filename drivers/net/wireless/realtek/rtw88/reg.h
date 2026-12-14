@@ -263,6 +263,7 @@
 #define BIT_DROP_DATA_EN	BIT(9)
 #define REG_TXDMA_STATUS	0x0210
 #define BTI_PAGE_OVF		BIT(2)
+#define BIT_TXPKTBUF_REQ_ERR	BIT(18)
 
 #define REG_RQPN_NPQ		0x0214
 #define BIT_MASK_NPQ		0xff
