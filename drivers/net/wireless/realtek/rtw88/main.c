@@ -22,6 +22,10 @@
 
 bool rtw_disable_lps_deep_mode;
 EXPORT_SYMBOL(rtw_disable_lps_deep_mode);
+static bool rtw_disable_scan_offload;
+static bool rtw_disable_bcn_filter;
+bool rtw_disable_ips;
+static bool rtw_usb_aql = true;
 bool rtw_bf_support = true;
 unsigned int rtw_debug_mask;
 EXPORT_SYMBOL(rtw_debug_mask);
@@ -35,10 +39,18 @@ EXPORT_SYMBOL(rtw_debug_mask);
 bool rtw_edcca_enabled = true;
 
 module_param_named(disable_lps_deep, rtw_disable_lps_deep_mode, bool, 0644);
+module_param_named(disable_scan_offload, rtw_disable_scan_offload, bool, 0444);
+module_param_named(disable_bcn_filter, rtw_disable_bcn_filter, bool, 0444);
+module_param_named(disable_ips, rtw_disable_ips, bool, 0644);
+module_param_named(usb_aql, rtw_usb_aql, bool, 0444);
 module_param_named(support_bf, rtw_bf_support, bool, 0644);
 module_param_named(debug_mask, rtw_debug_mask, uint, 0644);
 
 MODULE_PARM_DESC(disable_lps_deep, "Set Y to disable Deep PS");
+MODULE_PARM_DESC(disable_ips, "Set Y to disable inactive power save (IPS). Leaving IPS powers the chip on and reloads the BB/RF tables, which takes over 1 s on USB devices and is done on every reconnect or roam");
+MODULE_PARM_DESC(usb_aql, "Set N to not use the mac80211 airtime queue limit (AQL) on USB devices");
+MODULE_PARM_DESC(disable_scan_offload, "Set Y to scan in software (mac80211) instead of firmware scan offload");
+MODULE_PARM_DESC(disable_bcn_filter, "Set Y to let mac80211 watch beacons instead of the firmware beacon filter (connection loss is then found by mac80211)");
 MODULE_PARM_DESC(support_bf, "Set Y to enable beamformee support");
 MODULE_PARM_DESC(debug_mask, "Debugging mask");
 
@@ -230,6 +242,10 @@ static void rtw_watch_dog_work(struct work_struct *work)
 	rtw_coex_wl_status_check(rtwdev);
 	rtw_coex_query_bt_hid_list(rtwdev);
 
+	/* in case a txq with frames held back was not picked up again */
+	if (!list_empty(&rtwdev->txqs))
+		queue_work(rtwdev->tx_wq, &rtwdev->tx_work);
+
 	if (busy_traffic != test_bit(RTW_FLAG_BUSY_TRAFFIC, rtwdev->flags))
 		rtw_coex_wl_status_change_notify(rtwdev, 0);
 
@@ -257,6 +273,8 @@ static void rtw_watch_dog_work(struct work_struct *work)
 
 	/* make sure BB/RF is working for dynamic mech */
 	rtw_leave_lps(rtwdev);
+
+	rtw_hci_tx_watchdog(rtwdev);
 
 	rtw_phy_dynamic_mechanism(rtwdev);
 
@@ -302,7 +320,7 @@ static void rtw_ips_work(struct work_struct *work)
 	struct rtw_dev *rtwdev = container_of(work, struct rtw_dev, ips_work);
 
 	mutex_lock(&rtwdev->mutex);
-	if (rtwdev->hw->conf.flags & IEEE80211_CONF_IDLE)
+	if ((rtwdev->hw->conf.flags & IEEE80211_CONF_IDLE) && !rtw_disable_ips)
 		rtw_enter_ips(rtwdev);
 	mutex_unlock(&rtwdev->mutex);
 }
@@ -1720,6 +1738,21 @@ static void __update_firmware_feature(struct rtw_dev *rtwdev,
 	feature = le32_to_cpu(fw_hdr->feature);
 	fw->feature = feature & FW_FEATURE_SIG ? feature : 0;
 
+	/* Without this feature bit the driver never starts a firmware scan and
+	 * mac80211 falls back to its software scan.
+	 */
+	if (rtw_disable_scan_offload)
+		fw->feature &= ~FW_FEATURE_SCAN_OFFLOAD;
+
+	/* With the firmware beacon filter, mac80211 stops watching beacons and
+	 * relies on the firmware to report a lost AP. When the AP vanishes
+	 * (power loss) the firmware may never send that report, and the station
+	 * stays "associated" until something above notices. Without the bit,
+	 * mac80211's own beacon-loss/probe logic disconnects within seconds.
+	 */
+	if (rtw_disable_bcn_filter)
+		fw->feature &= ~FW_FEATURE_BCN_FILTER;
+
 	if (rtwdev->chip->id == RTW_CHIP_TYPE_8822C &&
 	    RTW_FW_SUIT_VER_CODE(rtwdev->fw) < RTW_FW_VER_CODE(9, 9, 13))
 		fw->feature_ext |= FW_FEATURE_EXT_OLD_PAGE_NUM;
@@ -2250,6 +2283,11 @@ int rtw_register_hw(struct rtw_dev *rtwdev, struct ieee80211_hw *hw)
 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_SCAN_RANDOM_SN);
 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_SET_SCAN_DWELL);
+	/* Needs the TX work to run again on TX completion, which only the
+	 * USB HCI does.
+	 */
+	if (rtw_hci_type(rtwdev) == RTW_HCI_TYPE_USB && rtw_usb_aql)
+		wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_AQL);
 
 #ifdef CONFIG_PM
 	hw->wiphy->wowlan = rtwdev->chip->wowlan_stub;

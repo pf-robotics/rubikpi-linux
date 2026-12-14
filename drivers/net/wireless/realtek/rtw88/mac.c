@@ -1232,6 +1232,14 @@ static int __priority_queue_cfg_legacy(struct rtw_dev *rtwdev,
 	return 0;
 }
 
+/* Pages of the TX buffer that all queues share. Data waiting there delays
+ * everything sent after it by (pages * page size / air rate). 0 keeps the
+ * chip default (all pages left after the per-queue ones).
+ */
+static unsigned int rtw_pubq_pages;
+module_param_named(pubq_pages, rtw_pubq_pages, uint, 0644);
+MODULE_PARM_DESC(pubq_pages, "Limit of shared TX buffer pages, applied at power on (0: chip default)");
+
 static int priority_queue_cfg(struct rtw_dev *rtwdev)
 {
 	const struct rtw_chip_info *chip = rtwdev->chip;
@@ -1267,6 +1275,12 @@ static int priority_queue_cfg(struct rtw_dev *rtwdev)
 
 	pubq_num = fifo->acq_pg_num - pg_tbl->hq_num - pg_tbl->lq_num -
 		   pg_tbl->nq_num - pg_tbl->exq_num - pg_tbl->gapq_num;
+	if (rtw_pubq_pages && rtw_pubq_pages < pubq_num) {
+		rtw_dbg(rtwdev, RTW_DBG_TX, "pubq pages %u -> %u\n",
+			pubq_num, rtw_pubq_pages);
+		pubq_num = rtw_pubq_pages;
+	}
+
 	if (rtw_chip_wcpu_11n(rtwdev))
 		return __priority_queue_cfg_legacy(rtwdev, pg_tbl, pubq_num);
 	else
