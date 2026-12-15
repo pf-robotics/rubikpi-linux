@@ -719,6 +719,8 @@ struct rtw_tx_report {
 	struct sk_buff_head queue;
 	atomic_t sn;
 	struct timer_list purge_timer;
+	/* times the purge timer found reports the firmware never sent */
+	atomic_t purge_cnt;
 };
 
 struct rtw_ra_report {

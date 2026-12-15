@@ -25,6 +25,21 @@ MODULE_PARM_DESC(reset_on_tx_stuck, "Set N to not reset the USB device when the 
 static bool rtw_usb_inject_tx_stuck;
 module_param_named(inject_tx_stuck, rtw_usb_inject_tx_stuck, bool, 0644);
 
+/* watch dog periods (2 s each) without a completed bulk-in URB before the
+ * device is reset, if a TX report went missing meanwhile
+ */
+#define RTW_USB_RX_STALL_CNT	2
+
+static bool rtw_usb_reset_on_rx_stall = true;
+module_param_named(reset_on_rx_stall, rtw_usb_reset_on_rx_stall, bool, 0644);
+MODULE_PARM_DESC(reset_on_rx_stall, "Set N to not reset the USB device when the chip stops sending received data");
+
+/* test hook: pretend nothing is received and a TX report went missing until
+ * the reset has been queued
+ */
+static bool rtw_usb_inject_rx_stall;
+module_param_named(inject_rx_stall, rtw_usb_inject_rx_stall, bool, 0644);
+
 #define RTW_USB_MAX_RXQ_LEN	512
 
 struct rtw_usb_txcb {
@@ -683,6 +698,7 @@ static void rtw_usb_read_port_complete(struct urb *urb)
 	struct sk_buff *skb = rxcb->rx_skb;
 
 	if (urb->status == 0) {
+		atomic_inc(&rtwusb->rx_urb_cnt);
 		if (urb->actual_length >= RTW_USB_MAX_RECVBUF_SZ ||
 		    urb->actual_length < 24) {
 			rtw_err(rtwdev, "failed to get urb length:%d\n",
@@ -793,9 +809,9 @@ static void rtw_usb_interface_cfg(struct rtw_dev *rtwdev)
  * queue stay allocated, nothing is transmitted any more and RX keeps working.
  * Seen with RTL8822CU after a firmware scan. Clearing the status bit,
  * restarting the TX DMA or restarting the firmware does not help; only a USB
- * reset brings TX back. Called every 2 seconds from the watch dog work.
+ * reset brings TX back.
  */
-static void rtw_usb_tx_watchdog(struct rtw_dev *rtwdev)
+static void rtw_usb_check_tx_stuck(struct rtw_dev *rtwdev)
 {
 	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
 	u32 status;
@@ -820,6 +836,67 @@ static void rtw_usb_tx_watchdog(struct rtw_dev *rtwdev)
 	rtw_err(rtwdev, "tx packet buffer request error (0x%08x), resetting usb device\n",
 		status);
 	usb_queue_reset_device(rtwusb->intf);
+}
+
+/* The chip can also stop sending anything on the bulk-in endpoint: no
+ * received frames, no C2H and so no TX reports, while bulk-out and register
+ * access over the control endpoint keep working and the TX packet buffer
+ * error is not set. Seen with RTL8822CU while associated, with and without
+ * a scan going on; only a USB reset brings RX back.
+ *
+ * No received frame for a while is not enough on its own: out of reach of
+ * the AP nothing arrives either. But then the firmware still reports the
+ * frames mac80211 sends to check the connection (null data, probe, auth)
+ * as failed, and those reports arrive over the bulk-in endpoint. So reset
+ * only if no bulk-in URB completed for RTW_USB_RX_STALL_CNT periods and a
+ * TX report went missing meanwhile.
+ */
+static void rtw_usb_check_rx_stall(struct rtw_dev *rtwdev)
+{
+	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
+	u32 rx = atomic_read(&rtwusb->rx_urb_cnt);
+	u32 purge = atomic_read(&rtwdev->tx_report.purge_cnt);
+	bool inject = rtw_usb_reset_on_rx_stall && rtw_usb_inject_rx_stall;
+
+	if (inject) {
+		rx = rtwusb->rx_urb_cnt_last;
+		purge = rtwusb->tx_rpt_purge_last + 1;
+	}
+
+	if (rx != rtwusb->rx_urb_cnt_last) {
+		rtwusb->rx_urb_cnt_last = rx;
+		rtwusb->tx_rpt_purge_last = purge;
+		rtwusb->rx_stall_cnt = 0;
+		rtwusb->rx_stall_purged = false;
+		return;
+	}
+
+	if (purge != rtwusb->tx_rpt_purge_last) {
+		rtwusb->tx_rpt_purge_last = purge;
+		rtwusb->rx_stall_purged = true;
+	}
+
+	if (rtwusb->rx_stall_cnt < U8_MAX)
+		rtwusb->rx_stall_cnt++;
+
+	if (!rtw_usb_reset_on_rx_stall ||
+	    rtwusb->rx_stall_cnt < RTW_USB_RX_STALL_CNT ||
+	    !rtwusb->rx_stall_purged)
+		return;
+
+	rtwusb->rx_stall_cnt = 0;
+	rtwusb->rx_stall_purged = false;
+	rtw_usb_inject_rx_stall = false;
+	rtw_err(rtwdev, "no data from the chip for %d s and tx reports missing, resetting usb device\n",
+		RTW_USB_RX_STALL_CNT * 2);
+	usb_queue_reset_device(rtwusb->intf);
+}
+
+/* Called every 2 seconds from the watch dog work, except while scanning. */
+static void rtw_usb_tx_watchdog(struct rtw_dev *rtwdev)
+{
+	rtw_usb_check_tx_stuck(rtwdev);
+	rtw_usb_check_rx_stall(rtwdev);
 }
 
 static struct rtw_hci_ops rtw_usb_ops = {

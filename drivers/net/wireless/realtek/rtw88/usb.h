@@ -66,6 +66,15 @@ struct rtw_usb {
 	struct usb_interface *intf;
 	u8 tx_stuck_cnt;
 
+	/* RX stall check: bulk-in URBs completed, and the counters seen by
+	 * the last watch dog period
+	 */
+	atomic_t rx_urb_cnt;
+	u32 rx_urb_cnt_last;
+	u32 tx_rpt_purge_last;
+	u8 rx_stall_cnt;
+	bool rx_stall_purged;
+
 	/* protects usb_data_index */
 	spinlock_t usb_lock;
 	__le32 *usb_data;

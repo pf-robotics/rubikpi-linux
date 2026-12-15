@@ -181,6 +181,7 @@ void rtw_tx_report_purge_timer(struct timer_list *t)
 		return;
 
 	rtw_warn(rtwdev, "failed to get tx report from firmware\n");
+	atomic_inc(&tx_report->purge_cnt);
 
 	spin_lock_irqsave(&tx_report->q_lock, flags);
 	skb_queue_purge(&tx_report->queue);
