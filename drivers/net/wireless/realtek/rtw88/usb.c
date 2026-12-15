@@ -32,7 +32,7 @@ module_param_named(inject_tx_stuck, rtw_usb_inject_tx_stuck, bool, 0644);
 
 static bool rtw_usb_reset_on_rx_stall = true;
 module_param_named(reset_on_rx_stall, rtw_usb_reset_on_rx_stall, bool, 0644);
-MODULE_PARM_DESC(reset_on_rx_stall, "Set N to not reset the USB device when the chip stops sending received data");
+MODULE_PARM_DESC(reset_on_rx_stall, "Set N to not reset the USB device when the chip stops sending received data (only checked with rtw88_core disable_bcn_filter=Y)");
 
 /* test hook: pretend nothing is received and a TX report went missing until
  * the reset has been queued
@@ -857,6 +857,20 @@ static void rtw_usb_check_rx_stall(struct rtw_dev *rtwdev)
 	u32 rx = atomic_read(&rtwusb->rx_urb_cnt);
 	u32 purge = atomic_read(&rtwdev->tx_report.purge_cnt);
 	bool inject = rtw_usb_reset_on_rx_stall && rtw_usb_inject_rx_stall;
+
+	/* With the firmware beacon filter, the AP's beacons do not reach the
+	 * host, and an idle link can go without bulk-in for longer than the
+	 * window; one lost keep-alive report would then reset a healthy
+	 * device. Only watch while beacons come up (disable_bcn_filter=Y in
+	 * rtw88_core): then 4 s without bulk-in means nothing is received.
+	 */
+	if (rtw_fw_feature_check(&rtwdev->fw, FW_FEATURE_BCN_FILTER)) {
+		rtwusb->rx_urb_cnt_last = rx;
+		rtwusb->tx_rpt_purge_last = purge;
+		rtwusb->rx_stall_cnt = 0;
+		rtwusb->rx_stall_purged = false;
+		return;
+	}
 
 	if (inject) {
 		rx = rtwusb->rx_urb_cnt_last;
