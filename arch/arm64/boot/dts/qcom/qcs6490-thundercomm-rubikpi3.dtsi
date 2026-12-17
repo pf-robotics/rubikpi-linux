@@ -35,6 +35,22 @@
 		serial12 = &uart12;
 	};
 
+	reserved-memory {
+		/*
+		 * Plain RAM that no fixed reservation overlaps, and the bootloader
+		 * leaves it intact across a warm reset (both checked on a DVT unit).
+		 */
+		ramoops@ffc00000 {
+			compatible = "ramoops";
+			reg = <0x0 0xffc00000 0x0 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x40000>;
+			ecc-size = <16>;
+			no-map;
+		};
+	};
+
 	pmic-glink {
 		compatible = "qcom,sm8350-pmic-glink", "qcom,pmic-glink";
 		#address-cells = <1>;
