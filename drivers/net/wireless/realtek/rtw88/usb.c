@@ -25,6 +25,10 @@ MODULE_PARM_DESC(reset_on_tx_stuck, "Set N to not reset the USB device when the 
 static bool rtw_usb_inject_tx_stuck;
 module_param_named(inject_tx_stuck, rtw_usb_inject_tx_stuck, bool, 0644);
 
+/* test hook: fail this many RX buffer allocations in the URB completion */
+static uint rtw_usb_inject_rx_nomem;
+module_param_named(inject_rx_nomem, rtw_usb_inject_rx_nomem, uint, 0644);
+
 #define RTW_USB_MAX_RXQ_LEN	512
 
 struct rtw_usb_txcb {
@@ -607,6 +611,18 @@ static void rtw_usb_tx_kick_off(struct rtw_dev *rtwdev)
 	queue_work(rtwusb->txwq, &rtwusb->tx_work);
 }
 
+/* Gives an RX buffer back for reuse, or frees it if enough are kept. */
+static void rtw_usb_rx_free_skb(struct rtw_usb *rtwusb, struct sk_buff *rx_skb)
+{
+	if (skb_queue_len(&rtwusb->rx_free_queue) >= RTW_USB_RX_SKB_NUM) {
+		dev_kfree_skb_any(rx_skb);
+		return;
+	}
+
+	skb_trim(rx_skb, 0);
+	skb_queue_tail(&rtwusb->rx_free_queue, rx_skb);
+}
+
 static void rtw_usb_rx_handler(struct work_struct *work)
 {
 	struct rtw_usb *rtwusb = container_of(work, struct rtw_usb, rx_work);
@@ -614,64 +630,131 @@ static void rtw_usb_rx_handler(struct work_struct *work)
 	const struct rtw_chip_info *chip = rtwdev->chip;
 	struct rtw_rx_pkt_stat pkt_stat;
 	struct ieee80211_rx_status rx_status;
-	struct sk_buff *skb;
+	struct sk_buff *rx_skb, *skb;
 	u32 pkt_desc_sz = chip->rx_pkt_desc_sz;
-	u32 pkt_offset;
+	u32 pkt_offset, skb_len;
 	u8 *rx_desc;
 	int limit;
 
 	for (limit = 0; limit < 200; limit++) {
-		skb = skb_dequeue(&rtwusb->rx_queue);
-		if (!skb)
+		rx_skb = skb_dequeue(&rtwusb->rx_queue);
+		if (!rx_skb)
 			break;
 
-		rx_desc = skb->data;
+		rx_desc = rx_skb->data;
 		chip->ops->query_rx_desc(rtwdev, rx_desc, &pkt_stat,
 					 &rx_status);
 		pkt_offset = pkt_desc_sz + pkt_stat.drv_info_sz +
 			     pkt_stat.shift;
+		skb_len = pkt_offset + pkt_stat.pkt_len;
+
+		if (skb_len > rx_skb->len) {
+			dev_dbg_ratelimited(rtwdev->dev,
+					    "RX packet of %u bytes in a transfer of %u\n",
+					    skb_len, rx_skb->len);
+			goto next;
+		}
+
+		if (!pkt_stat.is_c2h &&
+		    skb_queue_len(&rtwusb->rx_queue) >= RTW_USB_MAX_RXQ_LEN) {
+			dev_dbg_ratelimited(rtwdev->dev, "failed to get rx_queue, overflow\n");
+			goto next;
+		}
+
+		/* Hand on a copy of the packet's size: the URB buffer is
+		 * reused, and an order-4 block per frame held up the stack
+		 * would add to the memory pressure that makes new RX buffers
+		 * fail.
+		 */
+		skb = alloc_skb(skb_len, GFP_ATOMIC);
+		if (!skb) {
+			dev_dbg_ratelimited(rtwdev->dev,
+					    "no memory for an RX packet of %u bytes\n",
+					    skb_len);
+			goto next;
+		}
+		skb_put_data(skb, rx_desc, skb_len);
 
 		if (pkt_stat.is_c2h) {
-			skb_put(skb, pkt_stat.pkt_len + pkt_offset);
 			rtw_fw_c2h_cmd_rx_irqsafe(rtwdev, pkt_offset, skb);
-			continue;
+			goto next;
 		}
 
-		if (skb_queue_len(&rtwusb->rx_queue) >= RTW_USB_MAX_RXQ_LEN) {
-			dev_dbg_ratelimited(rtwdev->dev, "failed to get rx_queue, overflow\n");
-			dev_kfree_skb_any(skb);
-			continue;
-		}
-
-		skb_put(skb, pkt_stat.pkt_len);
-		skb_reserve(skb, pkt_offset);
+		skb_pull(skb, pkt_offset);
 		memcpy(skb->cb, &rx_status, sizeof(rx_status));
 		ieee80211_rx_irqsafe(rtwdev->hw, skb);
+next:
+		rtw_usb_rx_free_skb(rtwusb, rx_skb);
 	}
 }
 
 static void rtw_usb_read_port_complete(struct urb *urb);
 
-static void rtw_usb_rx_resubmit(struct rtw_usb *rtwusb, struct rx_usb_ctrl_block *rxcb)
+/* The buffer comes from rx_free_queue (RX buffers are reused); a new one is
+ * allocated only when none is free. An RX URB whose buffer or submission
+ * failed for lack of memory is tried again from rx_urb_work. Before, the URB was dropped without a word, and
+ * once all RTW_USB_RXCB_NUM were gone nothing more was read from the chip:
+ * no frames, no C2H (TX reports, scan results) until the device was reset.
+ * The 32 KB buffer is an order-4 allocation, and GFP_ATOMIC fails under
+ * memory pressure (seen with kswapd running).
+ */
+static void rtw_usb_rx_resubmit(struct rtw_usb *rtwusb, struct rx_usb_ctrl_block *rxcb,
+				gfp_t gfp)
 {
 	struct rtw_dev *rtwdev = rtwusb->rtwdev;
 	int error;
 
-	rxcb->rx_skb = alloc_skb(RTW_USB_MAX_RECVBUF_SZ, GFP_ATOMIC);
+	if (gfp == GFP_ATOMIC && READ_ONCE(rtw_usb_inject_rx_nomem)) {
+		WRITE_ONCE(rtw_usb_inject_rx_nomem, rtw_usb_inject_rx_nomem - 1);
+		goto try_later;
+	}
+
+	rxcb->rx_skb = skb_dequeue(&rtwusb->rx_free_queue);
 	if (!rxcb->rx_skb)
-		return;
+		rxcb->rx_skb = alloc_skb(RTW_USB_MAX_RECVBUF_SZ, gfp);
+	if (!rxcb->rx_skb)
+		goto try_later;
 
 	usb_fill_bulk_urb(rxcb->rx_urb, rtwusb->udev,
 			  usb_rcvbulkpipe(rtwusb->udev, rtwusb->pipe_in),
 			  rxcb->rx_skb->data, RTW_USB_MAX_RECVBUF_SZ,
 			  rtw_usb_read_port_complete, rxcb);
 
-	error = usb_submit_urb(rxcb->rx_urb, GFP_ATOMIC);
+	error = usb_submit_urb(rxcb->rx_urb, gfp);
 	if (error) {
-		kfree_skb(rxcb->rx_skb);
+		rtw_usb_rx_free_skb(rtwusb, rxcb->rx_skb);
+		rxcb->rx_skb = NULL;
 		if (error != -ENODEV)
 			rtw_err(rtwdev, "Err sending rx data urb %d\n",
 				error);
+		if (error == -ENOMEM)
+			goto try_later;
+	}
+	return;
+
+try_later:
+	rxcb->rx_skb = NULL;
+	if (READ_ONCE(rtwusb->rx_stopped))
+		return;
+	dev_warn_ratelimited(rtwdev->dev, "no memory for an RX buffer, retrying\n");
+	/* From the work itself, wait a little before the next try. */
+	queue_delayed_work(rtwusb->rxwq, &rtwusb->rx_urb_work,
+			   gfp == GFP_ATOMIC ? 0 : msecs_to_jiffies(10));
+}
+
+static void rtw_usb_rx_resubmit_work(struct work_struct *work)
+{
+	struct rtw_usb *rtwusb = container_of(to_delayed_work(work), struct rtw_usb,
+					      rx_urb_work);
+	struct rx_usb_ctrl_block *rxcb;
+	int i;
+
+	for (i = 0; i < RTW_USB_RXCB_NUM; i++) {
+		rxcb = &rtwusb->rx_cb[i];
+		if (READ_ONCE(rtwusb->rx_stopped))
+			return;
+		if (!rxcb->rx_skb)
+			rtw_usb_rx_resubmit(rtwusb, rxcb, GFP_KERNEL);
 	}
 }
 
@@ -687,13 +770,13 @@ static void rtw_usb_read_port_complete(struct urb *urb)
 		    urb->actual_length < 24) {
 			rtw_err(rtwdev, "failed to get urb length:%d\n",
 				urb->actual_length);
-			if (skb)
-				dev_kfree_skb_any(skb);
+			rtw_usb_rx_free_skb(rtwusb, skb);
 		} else {
+			skb_put(skb, urb->actual_length);
 			skb_queue_tail(&rtwusb->rx_queue, skb);
 			queue_work(rtwusb->rxwq, &rtwusb->rx_work);
 		}
-		rtw_usb_rx_resubmit(rtwusb, rxcb);
+		rtw_usb_rx_resubmit(rtwusb, rxcb, GFP_ATOMIC);
 	} else {
 		switch (urb->status) {
 		case -EINVAL:
@@ -712,8 +795,9 @@ static void rtw_usb_read_port_complete(struct urb *urb)
 			rtw_err(rtwdev, "status %d\n", urb->status);
 			break;
 		}
+		rxcb->rx_skb = NULL;
 		if (skb)
-			dev_kfree_skb_any(skb);
+			rtw_usb_rx_free_skb(rtwusb, skb);
 	}
 }
 
@@ -722,10 +806,16 @@ static void rtw_usb_cancel_rx_bufs(struct rtw_usb *rtwusb)
 	struct rx_usb_ctrl_block *rxcb;
 	int i;
 
+	WRITE_ONCE(rtwusb->rx_stopped, true);
+	cancel_delayed_work_sync(&rtwusb->rx_urb_work);
+
 	for (i = 0; i < RTW_USB_RXCB_NUM; i++) {
 		rxcb = &rtwusb->rx_cb[i];
 		usb_kill_urb(rxcb->rx_urb);
 	}
+
+	/* A completion before the kill may have queued it again. */
+	cancel_delayed_work_sync(&rtwusb->rx_urb_work);
 }
 
 static void rtw_usb_free_rx_bufs(struct rtw_usb *rtwusb)
@@ -847,6 +937,8 @@ static struct rtw_hci_ops rtw_usb_ops = {
 static int rtw_usb_init_rx(struct rtw_dev *rtwdev)
 {
 	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
+	struct sk_buff *rx_skb;
+	int i;
 
 	rtwusb->rxwq = create_singlethread_workqueue("rtw88_usb: rx wq");
 	if (!rtwusb->rxwq) {
@@ -855,8 +947,17 @@ static int rtw_usb_init_rx(struct rtw_dev *rtwdev)
 	}
 
 	skb_queue_head_init(&rtwusb->rx_queue);
+	skb_queue_head_init(&rtwusb->rx_free_queue);
+
+	for (i = 0; i < RTW_USB_RX_SKB_NUM; i++) {
+		rx_skb = alloc_skb(RTW_USB_MAX_RECVBUF_SZ, GFP_KERNEL);
+		if (rx_skb)
+			skb_queue_tail(&rtwusb->rx_free_queue, rx_skb);
+	}
 
 	INIT_WORK(&rtwusb->rx_work, rtw_usb_rx_handler);
+	INIT_DELAYED_WORK(&rtwusb->rx_urb_work, rtw_usb_rx_resubmit_work);
+	rtwusb->rx_stopped = false;
 
 	return 0;
 }
@@ -869,7 +970,7 @@ static void rtw_usb_setup_rx(struct rtw_dev *rtwdev)
 	for (i = 0; i < RTW_USB_RXCB_NUM; i++) {
 		struct rx_usb_ctrl_block *rxcb = &rtwusb->rx_cb[i];
 
-		rtw_usb_rx_resubmit(rtwusb, rxcb);
+		rtw_usb_rx_resubmit(rtwusb, rxcb, GFP_KERNEL);
 	}
 }
 
@@ -881,6 +982,8 @@ static void rtw_usb_deinit_rx(struct rtw_dev *rtwdev)
 
 	flush_workqueue(rtwusb->rxwq);
 	destroy_workqueue(rtwusb->rxwq);
+
+	skb_queue_purge(&rtwusb->rx_free_queue);
 }
 
 static int rtw_usb_init_tx(struct rtw_dev *rtwdev)
